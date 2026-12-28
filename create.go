@@ -1,7 +1,12 @@
 package sqlserver
 
 import (
+	"database/sql"
+	"errors"
 	"reflect"
+	"strings"
+
+	mssql "github.com/microsoft/go-mssqldb"
 
 	"github.com/ormy-go/ormy"
 	"github.com/ormy-go/ormy/callbacks"
@@ -126,6 +131,9 @@ func Create(db *ormy.DB) {
 		}
 		if db.Statement.Schema != nil && hasOutput {
 			rows, err := db.Statement.ConnPool.QueryContext(db.Statement.Context, query, db.Statement.Vars...)
+			if hasEnabledTrigger(err) {
+				rows, err = queryOutputInto(db, query)
+			}
 			if db.AddError(err) == nil {
 				defer rows.Close()
 				ormy.Scan(rows, db, ormy.ScanUpdate|ormy.ScanOnConflictDoNothing)
@@ -236,4 +244,42 @@ func outputInserted(db *ormy.DB) (hasOutput bool) {
 		}
 	}
 	return hasOutput
+}
+
+// hasEnabledTrigger reports whether SQL Server rejected an OUTPUT clause without
+// INTO because the target table has an enabled trigger.
+func hasEnabledTrigger(err error) bool {
+	var mssqlErr mssql.Error
+	return errors.As(err, &mssqlErr) && mssqlErr.Number == 334
+}
+
+// queryOutputInto runs an insert built by Create again, collecting the output in
+// a temporary table, which SQL Server allows on tables with triggers. The first
+// attempt was rejected, so no rows are inserted twice.
+func queryOutputInto(db *ormy.DB, query string) (*sql.Rows, error) {
+	var columns []string
+	for _, field := range db.Statement.Schema.FieldsWithDefaultDBValue {
+		if field.Readable {
+			columns = append(columns, db.Statement.Quote(clause.Column{Name: field.DBName}))
+		}
+	}
+
+	var (
+		list   = strings.Join(columns, ",")
+		from   = " FROM " + db.Statement.Quote(clause.Table{Name: clause.CurrentTable})
+		output = " OUTPUT INSERTED." + strings.Join(columns, ", INSERTED.")
+	)
+
+	// SELECT INTO gives the temporary table the column types of the target table,
+	// and the UNION keeps it from copying the IDENTITY property. The added column
+	// records the order of the output, which a SELECT without ORDER BY may not keep,
+	// and ormy.Scan relies on that order to match new rows to the records of a slice.
+	query = "DROP TABLE IF EXISTS #ormy_output;" +
+		"SELECT TOP 0 " + list + " INTO #ormy_output" + from +
+		" UNION ALL SELECT TOP 0 " + list + from + ";" +
+		"ALTER TABLE #ormy_output ADD ormy_output_order INT IDENTITY(1,1);" +
+		strings.Replace(query, output, output+" INTO #ormy_output ("+list+")", 1) +
+		"SELECT " + list + " FROM #ormy_output ORDER BY ormy_output_order;DROP TABLE #ormy_output;"
+
+	return db.Statement.ConnPool.QueryContext(db.Statement.Context, query, db.Statement.Vars...)
 }
